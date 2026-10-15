@@ -27,6 +27,17 @@ end
 
 alsa_monitor.rules = alsa_monitor.rules or {}
 
+-- Volume in hardware steps only: without the decibel table PipeWire sets the
+-- ALC298 output amplifier alone and adds no software gain to the samples.
+table.insert(alsa_monitor.rules, {
+  matches = {
+    { { "device.name", "equals", "alsa_card.pci-0000_00_1f.3-platform-skl_hda_dsp_generic" } },
+  },
+  apply_properties = {
+    ["api.alsa.ignore-dB"] = true,
+  },
+})
+
 -- Every output of the analog PCM: 48 kHz.
 table.insert(alsa_monitor.rules, {
   matches = analog_output(nil),
