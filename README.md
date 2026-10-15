@@ -1,8 +1,9 @@
 # galaxybook4-audio
 
-Complete sound support for the Samsung Galaxy Book4 Ultra on Linux: all four
-speakers, headphones at the sample rate of the music (44.1, 48, 96 or
-192 kHz, bit-perfect), the built-in microphones and HDMI/DisplayPort audio.
+Sound support for the Samsung Galaxy Book4 Ultra on Linux: all four
+speakers, and headphones at the sample rate of the music (44.1, 48, 96 or
+192 kHz, bit-perfect). The built-in microphones and HDMI/DisplayPort audio
+keep working as before.
 
 It installs with one script and works on the distribution's own kernel and
 firmware. Nothing in the kernel or the firmware packages is replaced.
@@ -13,8 +14,8 @@ firmware. Nothing in the kernel or the firmware packages is replaced.
   tweeters with four Maxim MAX98390 amplifiers. Current kernels have no driver
   for them on this model, so the speakers are silent. This project adds one,
   built for your kernel with DKMS. It programs the amplifiers with the speaker
-  parameters from Samsung's Windows driver, switches them on only while sound
-  plays, and sets them up again after suspend and hibernation.
+  filter settings from Samsung's Windows driver, switches them on only while
+  sound plays, and keeps them working across suspend.
 - **Headphones in hi-res.** The audio DSP of this laptop normally converts
   everything to 48 kHz. This project installs a DSP configuration (an SOF
   topology) that sends the headphone output to the codec unchanged, so a
@@ -23,6 +24,15 @@ firmware. Nothing in the kernel or the firmware packages is replaced.
 - **Speakers stay at 48 kHz.** The speaker amplifiers support at most 48 kHz.
   PipeWire is set up so that the headphone output follows the music and the
   speaker output stays at 48 kHz.
+- **Volume without touching the samples.** The volume control sets the
+  codec's output amplifier in 0.5 dB steps and nothing else, so playback stays
+  bit-perfect at any volume. The volume slider therefore moves in even 0.5 dB
+  steps: 100% is 0 dB and 50% is about -32 dB.
+
+To keep playback bit-perfect, play through PipeWire. Players that offer an
+"exclusive" or "bit-perfect" mode that opens the sound card directly bypass
+these settings: other applications lose sound while they play, and the
+speakers are no longer held at 48 kHz.
 
 ## Requirements
 

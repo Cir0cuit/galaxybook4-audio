@@ -46,7 +46,7 @@ SOF firmware, and headphone playback runs at the source sample rate.
      transfer;
    - keeps amplifiers off unless the ALC298 codec is active, by linking each
      amplifier as a runtime-PM supplier of the codec device;
-   - restores state after suspend and hibernation, and switches the amplifiers
+   - programs the amplifiers again on resume from system sleep, and switches them
      off at shutdown.
 3. **Session policy** (`config/`). PipeWire and WirePlumber drop-ins: the
    headphone sink accepts 44.1/48/96/192 kHz so the graph follows the stream
