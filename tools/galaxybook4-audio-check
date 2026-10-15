@@ -1,0 +1,720 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# galaxybook4-audio-check: read-only diagnostics for galaxybook4-audio on
+# the Samsung Galaxy Book4 Ultra. Changes nothing on the system.
+#
+# Exit status: 0 no problems, 1 problems found, 2 usage error.
+
+set -euo pipefail
+
+NAME=galaxybook4-audio
+MODULE=max98390_galaxybook
+TPLG_NAME=sof-hda-generic-2ch-galaxybook4.tplg
+TPLG_PATH=/lib/firmware/updates/intel/sof-ipc4-tplg/$TPLG_NAME
+MANIFEST=/var/lib/$NAME/manifest
+CODEC_ID="HDA:10ec0298,144dc1d8"
+AMP_ACPI=MAX98390:00
+EXPECTED_AMPS=4
+HP_RATES="44100 48000 96000 192000"
+
+R=${GB4_ROOT:-}
+R=${R%/}
+JSON=0
+OPT_USER=
+
+usage() {
+	cat <<EOF
+Usage: $NAME-check [--json] [--user NAME]
+
+Checks the speaker amplifier driver, the SOF topology, the sound card and
+the PipeWire settings, and lists leftovers of earlier workarounds.
+
+  --json        print the results as JSON
+  --user NAME   check the PipeWire session of NAME (default: the calling
+                user, or the user who ran sudo)
+  -h, --help    show this help
+EOF
+}
+
+while (($#)); do
+	case $1 in
+	--json) JSON=1 ;;
+	--user)
+		[[ $# -ge 2 ]] || { usage >&2; exit 2; }
+		OPT_USER=$2
+		shift
+		;;
+	--user=*) OPT_USER=${1#--user=} ;;
+	-h | --help) usage; exit 0 ;;
+	*) usage >&2; exit 2 ;;
+	esac
+	shift
+done
+
+rp() { printf '%s%s' "$R" "$1"; }
+
+# External commands; in a test root only stubs from GB4_STUB_DIR are used.
+have() {
+	if [[ -n $R ]]; then
+		[[ -n ${GB4_STUB_DIR:-} && -x $GB4_STUB_DIR/$1 ]]
+	else
+		command -v "$1" >/dev/null 2>&1
+	fi
+}
+x() {
+	local c=$1
+	shift
+	if [[ -n $R ]]; then
+		"$GB4_STUB_DIR/$c" "$@"
+	else
+		command "$c" "$@"
+	fi
+}
+
+readf() {
+	local f
+	f=$(rp "$1")
+	[[ -r $f ]] && tr -d '\n' <"$f"
+	return 0
+}
+
+# --- results ------------------------------------------------------------
+
+declare -a C_ID=() C_STATUS=() C_TITLE=() C_DETAIL=()
+FAILS=0 WARNS=0
+
+# result ID STATUS TITLE [DETAIL LINES...]; STATUS is ok, warn, fail or info.
+result() {
+	local id=$1 status=$2 title=$3
+	shift 3
+	C_ID+=("$id")
+	C_STATUS+=("$status")
+	C_TITLE+=("$title")
+	local IFS=$'\n'
+	C_DETAIL+=("$*")
+	case $status in
+	fail) FAILS=$((FAILS + 1)) ;;
+	warn) WARNS=$((WARNS + 1)) ;;
+	esac
+}
+
+json_str() {
+	local s=$1
+	s=${s//\\/\\\\}
+	s=${s//\"/\\\"}
+	s=${s//$'\t'/\\t}
+	s=${s//$'\r'/}
+	s=${s//$'\n'/\\n}
+	printf '"%s"' "$s"
+}
+
+print_json() {
+	local i line first overall=ok
+	((FAILS)) && overall=fail
+	printf '{\n  "tool": "%s-check",\n  "installed_version": %s,\n  "status": "%s",\n  "failures": %d,\n  "warnings": %d,\n  "checks": [' \
+		"$NAME" "$(json_str "$INSTALLED_VERSION")" "$overall" "$FAILS" "$WARNS"
+	for i in "${!C_ID[@]}"; do
+		((i)) && printf ','
+		printf '\n    {"id": %s, "status": %s, "title": %s, "details": [' \
+			"$(json_str "${C_ID[i]}")" "$(json_str "${C_STATUS[i]}")" "$(json_str "${C_TITLE[i]}")"
+		first=1
+		while IFS= read -r line; do
+			[[ -z $line ]] && continue
+			((first)) || printf ', '
+			first=0
+			json_str "$line"
+		done <<<"${C_DETAIL[i]}"
+		printf ']}'
+	done
+	printf '\n  ]\n}\n'
+}
+
+print_text() {
+	local i tag line
+	echo "$NAME-check${INSTALLED_VERSION:+ (installed version $INSTALLED_VERSION)}"
+	for i in "${!C_ID[@]}"; do
+		case ${C_STATUS[i]} in
+		ok) tag='[ OK ]' ;;
+		warn) tag='[WARN]' ;;
+		fail) tag='[FAIL]' ;;
+		*) tag='[INFO]' ;;
+		esac
+		printf '%s %s\n' "$tag" "${C_TITLE[i]}"
+		while IFS= read -r line; do
+			[[ -n $line ]] && printf '       %s\n' "$line"
+		done <<<"${C_DETAIL[i]}"
+	done
+	echo
+	if ((FAILS)); then
+		echo "$FAILS problem(s), $WARNS warning(s)."
+	else
+		echo "No problems found, $WARNS warning(s)."
+	fi
+}
+
+# --- checks -------------------------------------------------------------
+
+INSTALLED_VERSION=
+if [[ -r $(rp "$MANIFEST") ]]; then
+	INSTALLED_VERSION=$(awk -F'\t' '$1 == "version" { print $2 }' "$(rp "$MANIFEST")")
+fi
+
+# setting NAME: a choice recorded by the installer (hires, wireplumber,
+# firmware, mok_cert); empty when unknown.
+setting() {
+	[[ -r $(rp "$MANIFEST") ]] || return 0
+	awk -F'\t' -v n="$1" '$1 == "setting" && $2 == n { v = $3 } END { print v }' "$(rp "$MANIFEST")"
+}
+HIRES=$(setting hires)
+HIRES=${HIRES:-on}
+WP_SERIES=$(setting wireplumber)
+
+# The kernel log of this boot (empty when it cannot be read).
+KLOG=
+if have journalctl; then
+	KLOG=$(x journalctl -k -b -o cat --no-pager 2>/dev/null || true)
+fi
+
+check_hardware() {
+	local product board
+	product=$(readf /sys/class/dmi/id/product_name)
+	board=$(readf /sys/class/dmi/id/board_name)
+	if [[ $product == 960XGL && $board == NP960XGL* ]]; then
+		result hardware info "Hardware: $(readf /sys/class/dmi/id/product_family) ($product, $board)"
+	else
+		result hardware warn "Hardware: '$product' / '$board' is not a Galaxy Book4 Ultra"
+	fi
+}
+
+check_installed() {
+	local f missing=() files=("/etc/modprobe.d/$NAME.conf")
+	if [[ $HIRES == on ]]; then
+		files+=("$TPLG_PATH")
+		case $WP_SERIES in
+		0.4) files+=("/etc/wireplumber/main.lua.d/51-$NAME.lua" "/etc/pipewire/pipewire.conf.d/60-$NAME.conf") ;;
+		none) ;;
+		*) files+=("/etc/wireplumber/wireplumber.conf.d/60-$NAME.conf" "/etc/pipewire/pipewire.conf.d/60-$NAME.conf") ;;
+		esac
+	fi
+	for f in "${files[@]}"; do
+		[[ -f $(rp "$f") ]] || missing+=("missing: $f")
+	done
+	if ((${#missing[@]})); then
+		result files fail "Installed files" "${missing[@]}"
+		return
+	fi
+	if [[ $HIRES != on ]]; then
+		result files ok "Installed files" "the hi-res topology was not selected at installation"
+		return
+	fi
+	local want have
+	have=$(sha256sum "$(rp "$TPLG_PATH")" | cut -d' ' -f1)
+	if [[ -r $(rp "$MANIFEST") ]]; then
+		want=$(awk -F'\t' -v p="$TPLG_PATH" '$1 == "file" && $2 == p { print $3 }' "$(rp "$MANIFEST")")
+	fi
+	if [[ -n ${want:-} && $want != "$have" ]]; then
+		result files fail "Installed files" "$TPLG_PATH differs from the installed version (sha256 $have)"
+	else
+		result files ok "Installed files" "topology sha256 $have"
+	fi
+}
+
+check_module() {
+	local ver signer detail=()
+	if [[ -d $(rp "/sys/module/$MODULE") ]]; then
+		ver=$(readf "/sys/module/$MODULE/version")
+		if [[ -n $ver ]]; then
+			detail+=("version $ver")
+		elif [[ -n $INSTALLED_VERSION ]]; then
+			detail+=("installed package version $INSTALLED_VERSION")
+		fi
+		have modinfo && signer=$(x modinfo -F signer "$MODULE" 2>/dev/null | head -n1) &&
+			[[ -n $signer ]] && detail+=("signed by: $signer")
+		result module ok "Amplifier driver $MODULE is loaded" "${detail[@]}"
+	else
+		detail+=("The speakers stay silent without it.")
+		if have dkms; then
+			local st
+			st=$(x dkms status -m "$NAME" -k "$(uname -r)" 2>/dev/null | head -n1 || true)
+			detail+=("dkms status: ${st:-$NAME is not installed for $(uname -r)}")
+		fi
+		detail+=("Try: sudo modprobe $MODULE, then: sudo dmesg | grep -i max98390")
+		result module fail "Amplifier driver $MODULE is not loaded" "${detail[@]}"
+	fi
+	local m old=()
+	for m in snd_hda_scodec_max98390 snd_hda_scodec_max98390_i2c; do
+		[[ -d $(rp "/sys/module/$m") ]] || continue
+		# The kernel's own driver is not a leftover (see check_amps).
+		in_tree_module "$m" && continue
+		old+=("$m is loaded")
+	done
+	if ((${#old[@]})); then
+		result old-driver fail "An earlier amplifier driver is loaded" "${old[@]}" \
+			"It competes with $MODULE for the amplifiers; reboot after installing."
+	fi
+}
+
+# in_tree_module NAME: true when the loaded module NAME came with the
+# kernel (its taint flags do not include O, out-of-tree).
+in_tree_module() {
+	local t
+	[[ -r $(rp "/sys/module/$1/taint") ]] || return 1
+	t=$(readf "/sys/module/$1/taint")
+	[[ $t != *O* ]]
+}
+
+# Amplifier I2C devices bound to the driver: "name<TAB>runtime status".
+AMPS=()
+find_amps() {
+	local d mod
+	AMPS=()
+	for d in "$(rp /sys/bus/i2c/devices)"/*; do
+		[[ -e $d/driver/module ]] || continue
+		mod=$(basename "$(readlink -f "$d/driver/module")")
+		[[ $mod == "$MODULE" ]] || continue
+		AMPS+=("${d##*/}"$'\t'"$(cat "$d/power/runtime_status" 2>/dev/null || echo unknown)")
+	done
+}
+
+# kernel_amps: true when amplifiers are bound to an in-kernel
+# snd_hda_scodec_max98390 (kernels that support this model themselves);
+# sets KERNEL_AMPS to their number.
+KERNEL_AMPS=0
+kernel_amps() {
+	local d mod
+	KERNEL_AMPS=0
+	in_tree_module snd_hda_scodec_max98390 || return 1
+	for d in "$(rp /sys/bus/i2c/devices)"/*-max98390-hda.*; do
+		[[ -e $d/driver/module ]] || continue
+		mod=$(basename "$(readlink -f "$d/driver/module")")
+		[[ $mod == snd_hda_scodec_max98390* ]] && KERNEL_AMPS=$((KERNEL_AMPS + 1))
+	done
+	((KERNEL_AMPS > 0))
+}
+
+check_amps() {
+	local a detail=() bus=
+	local node
+	node=$(readlink -f "$(rp "/sys/bus/acpi/devices/$AMP_ACPI")/physical_node" 2>/dev/null || true)
+	[[ -n $node ]] && bus=$(basename "$(dirname "$node")")
+	find_amps
+	if ((${#AMPS[@]} == 0)) && kernel_amps; then
+		result amps ok "$KERNEL_AMPS amplifiers driven by the kernel's own driver (snd_hda_scodec_max98390)" \
+			"This kernel supports the amplifiers itself; $MODULE stays idle."
+		return
+	fi
+	for a in "${AMPS[@]}"; do
+		detail+=("${a%%$'\t'*}: runtime PM ${a#*$'\t'}")
+	done
+	[[ -n $bus ]] && detail+=("ACPI $AMP_ACPI is on $bus")
+	if ((${#AMPS[@]} == EXPECTED_AMPS)); then
+		result amps ok "$EXPECTED_AMPS amplifiers bound to $MODULE" "${detail[@]}"
+	else
+		result amps fail "${#AMPS[@]} of $EXPECTED_AMPS amplifiers bound to $MODULE" "${detail[@]}"
+	fi
+}
+
+codec_device() {
+	local d
+	for d in "$(rp /sys/bus/hdaudio/devices)"/*; do
+		[[ -r $d/vendor_id ]] || continue
+		if [[ $(<"$d/vendor_id") == 0x10ec0298 ]]; then
+			printf '%s' "${d##*/}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+check_power() {
+	local codec cstate a name state links=0 l detail=() unsupported=0 awake=0
+	if ! codec=$(codec_device); then
+		result power fail "ALC298 codec device not found on the HDA bus" \
+			"The SOF driver did not start; see: sudo dmesg | grep -i sof"
+		return
+	fi
+	cstate=$(readf "/sys/bus/hdaudio/devices/$codec/power/runtime_status")
+	detail+=("codec $codec: runtime PM $cstate")
+	for a in "${AMPS[@]}"; do
+		name=${a%%$'\t'*}
+		state=${a#*$'\t'}
+		[[ $state == unsupported ]] && unsupported=$((unsupported + 1))
+		[[ $state == active ]] && awake=$((awake + 1))
+		l=$(rp "/sys/class/devlink/i2c:$name--hdaudio:$codec")
+		if [[ -e $l ]]; then
+			links=$((links + 1))
+			detail+=("link $name -> $codec: $(cat "$l/status" 2>/dev/null || echo unknown)")
+		else
+			detail+=("no device link $name -> $codec")
+		fi
+	done
+	if ((${#AMPS[@]} == 0 && KERNEL_AMPS > 0)); then
+		result power info "Amplifier power management is up to the kernel's own driver" "${detail[@]}"
+	elif ((${#AMPS[@]} == 0)); then
+		result power warn "Amplifier power management not checked (no amplifiers bound)" "${detail[@]}"
+	elif ((links != ${#AMPS[@]})); then
+		result power fail "Amplifiers are not linked to the codec; they will not power down when idle" "${detail[@]}"
+	elif ((unsupported)); then
+		result power warn "Runtime power management is not enabled on $unsupported amplifier(s)" "${detail[@]}"
+	elif [[ $cstate == suspended && $awake -gt 0 ]]; then
+		result power warn "Amplifiers are powered while the codec is idle" "${detail[@]}"
+	else
+		result power ok "Amplifiers follow the codec power state" "${detail[@]}"
+	fi
+}
+
+# The topology file name that the running kernel was given, from snd_sof
+# (Linux 6.13 and later) or snd_sof_pci (Linux 6.12 and older). An unset
+# parameter reads "(null)".
+tplg_param() {
+	local p m
+	for m in snd_sof snd_sof_pci; do
+		p=$(readf "/sys/module/$m/parameters/tplg_filename")
+		if [[ -n $p && $p != "(null)" ]]; then
+			printf '%s' "$p"
+			return 0
+		fi
+	done
+	return 0
+}
+
+check_topology() {
+	local p detail=() line loaded=
+	p=$(tplg_param)
+	line=$(grep 'loading topology' <<<"$KLOG" | tail -n1 || true)
+	if [[ -n $line ]]; then
+		detail+=("kernel log: ${line#*: }")
+		loaded=${line##*/}
+	fi
+	if [[ ! -d $(rp /sys/module/snd_sof) ]]; then
+		result topology fail "The SOF driver is not loaded" "${detail[@]}"
+	elif [[ $HIRES != on ]]; then
+		if [[ $p == "$TPLG_NAME" ]]; then
+			result topology warn "SOF topology: $TPLG_NAME, but the installer did not select it" "${detail[@]}"
+		else
+			result topology info "SOF topology: ${loaded:-stock} (the hi-res topology was not selected at installation)" \
+				"${detail[@]}" "install.sh explains why; \"install.sh --hires on\" selects it anyway."
+		fi
+	elif [[ $p != "$TPLG_NAME" ]]; then
+		result topology fail "SOF topology parameter is '${p:-unset}', expected $TPLG_NAME" \
+			"${detail[@]}" "Reboot after installing, or check /etc/modprobe.d/$NAME.conf."
+	elif [[ -n $loaded && $loaded != "$TPLG_NAME" ]]; then
+		result topology fail "The kernel loaded $loaded instead of $TPLG_NAME" "${detail[@]}"
+	else
+		result topology ok "SOF topology: $TPLG_NAME" "${detail[@]}"
+	fi
+}
+
+# The SOF firmware the kernel booted, from the kernel log.
+check_firmware() {
+	local v at_install
+	v=$(sed -n 's/.*Booted firmware version: *\([0-9][0-9.]*\).*/\1/p' <<<"$KLOG" | tail -n1)
+	[[ -n $v ]] || v=$(sed -n 's/.*Firmware info: version \([0-9]*:[0-9]*:[0-9]*\).*/\1/p' <<<"$KLOG" | tail -n1 | tr : .)
+	at_install=$(setting firmware)
+	if [[ -z $v ]]; then
+		result firmware info "SOF firmware version not found in the kernel log"
+		return
+	fi
+	if [[ $HIRES != on ]]; then
+		result firmware info "SOF firmware $v"
+		return
+	fi
+	case $v in
+	2.14.*) result firmware ok "SOF firmware $v (the topology was tested with 2.14)" ;;
+	2.12.* | 2.13.* | 2.15.*) result firmware ok "SOF firmware $v (expected to work; tested with 2.14)" ;;
+	*)
+		result firmware warn "SOF firmware $v: the topology was tested with 2.14 and is expected to work with 2.12 to 2.15" \
+			"If the sound card fails to start, run install.sh again: it keeps the stock topology for such firmware."
+		;;
+	esac
+	if [[ -n $at_install && $at_install != "$v" ]]; then
+		result firmware-changed info "The SOF firmware changed since installation ($at_install, now $v)" \
+			"Run install.sh again to check the new firmware against the topology."
+	fi
+}
+
+sof_card() {
+	local line
+	while IFS= read -r line; do
+		if [[ $line =~ ^[[:space:]]*([0-9]+)[[:space:]]+\[.*\]:[[:space:]]+sof-hda-dsp ]]; then
+			printf '%s' "${BASH_REMATCH[1]}"
+			return 0
+		fi
+	done <"$(rp /proc/asound/cards)"
+	return 1
+}
+
+check_pcm() {
+	local card dir detail=() missing=() pcm hw
+	if [[ ! -r $(rp /proc/asound/cards) ]] || ! card=$(sof_card); then
+		if [[ $(tplg_param) == "$TPLG_NAME" ]]; then
+			result pcm fail "No sof-hda-dsp sound card, and the hi-res topology is selected" \
+				"If the kernel log shows a topology error (sudo dmesg | grep -i -e sof -e tplg)," \
+				"remove the two tplg_filename lines from /etc/modprobe.d/$NAME.conf" \
+				"and reboot: the stock topology is used again."
+		else
+			result pcm fail "No sof-hda-dsp sound card" "See: sudo dmesg | grep -i sof"
+		fi
+		return
+	fi
+	dir=/proc/asound/card$card
+	for pcm in pcm0p pcm0c pcm3p pcm4p pcm5p pcm6c; do
+		[[ -d $(rp "$dir/$pcm") ]] || missing+=("$dir/$pcm is missing")
+	done
+	detail+=("card $card: $(sed -n 's/^id: //p' "$(rp "$dir/pcm0p/info")" 2>/dev/null)")
+	hw=$(cat "$(rp "$dir/pcm0p/sub0/hw_params")" 2>/dev/null || echo closed)
+	if [[ $hw == closed ]]; then
+		detail+=("headphone/speaker PCM idle")
+	else
+		detail+=("playing: $(awk '/^(format|rate):/ { printf "%s ", $0 }' <<<"$hw")")
+	fi
+	if ((${#missing[@]})); then
+		result pcm fail "Sound card $card is missing PCM devices" "${missing[@]}" "${detail[@]}"
+	else
+		result pcm ok "Sound card $card: analog playback/capture, HDMI/DP 1-3 and digital microphones" "${detail[@]}"
+	fi
+}
+
+session_user() {
+	local u=${OPT_USER:-}
+	if [[ -z $u ]]; then
+		if [[ $EUID -ne 0 ]]; then
+			u=$(id -un)
+		else
+			u=${SUDO_USER:-}
+		fi
+	fi
+	[[ -n $u && $u != root ]] && printf '%s' "$u"
+}
+
+pw_dump_as() {
+	local user=$1 uid
+	if [[ -n $R ]]; then
+		x pw-dump
+	elif [[ $(id -un) == "$user" ]]; then
+		pw-dump 2>/dev/null
+	elif [[ $EUID -eq 0 ]]; then
+		uid=$(id -u "$user")
+		runuser -u "$user" -- env XDG_RUNTIME_DIR="/run/user/$uid" pw-dump 2>/dev/null
+	else
+		return 1
+	fi
+}
+
+# Print "sink<TAB>name<TAB>rate<TAB>allowed rates<TAB>suspend timeout" for
+# the sinks of the card, and "settings<TAB>clock.allowed-rates<TAB><value>".
+PW_PARSE='
+import json, sys
+data = json.load(sys.stdin)
+for o in data:
+    t = o.get("type", "")
+    info = o.get("info") or {}
+    if t == "PipeWire:Interface:Node":
+        p = info.get("props") or {}
+        if p.get("media.class") != "Audio/Sink":
+            continue
+        if sys.argv[1] not in str(p.get("alsa.components", "")):
+            continue
+        print("\t".join(["sink", str(p.get("device.profile.name", p.get("node.name", "?"))),
+                         str(p.get("audio.rate", "-")), str(p.get("audio.allowed-rates", "-")),
+                         str(p.get("session.suspend-timeout-seconds", "-"))]))
+    elif t == "PipeWire:Interface:Metadata" and (o.get("props") or {}).get("metadata.name") == "settings":
+        for m in o.get("metadata") or []:
+            if m.get("key") == "clock.allowed-rates":
+                print("\t".join(["settings", "clock.allowed-rates", json.dumps(m.get("value"))]))
+'
+
+rates_of() {
+	tr -c '0-9' ' ' <<<"$1" | xargs
+}
+
+check_pipewire() {
+	local user dump parsed kind name rate allowed suspend detail=() status=ok hp=0 py problems=()
+	if [[ $HIRES != on ]]; then
+		result pipewire info "PipeWire not checked (the hi-res topology was not selected at installation)"
+		return
+	fi
+	if ! user=$(session_user); then
+		result pipewire info "PipeWire not checked (no user session; use --user NAME)"
+		return
+	fi
+	if ! have pw-dump; then
+		result pipewire info "PipeWire not checked (pw-dump is not installed)"
+		return
+	fi
+	py=$(command -v python3 || true)
+	if [[ -z $py ]]; then
+		result pipewire info "PipeWire not checked (python3 is needed to read pw-dump)"
+		return
+	fi
+	if ! dump=$(pw_dump_as "$user") || [[ -z $dump ]]; then
+		result pipewire warn "PipeWire of $user is not running or not reachable"
+		return
+	fi
+	parsed=$("$py" -I -c "$PW_PARSE" "$CODEC_ID" <<<"$dump" 2>/dev/null) || {
+		result pipewire warn "Could not parse pw-dump output"
+		return
+	}
+	while IFS=$'\t' read -r kind name rate allowed suspend; do
+		[[ -z $kind ]] && continue
+		if [[ $kind == settings ]]; then
+			detail+=("graph allowed rates: $(rates_of "$rate")")
+			[[ $(rates_of "$rate") == "$HP_RATES" ]] || status=warn
+			continue
+		fi
+		# The analog outputs only; HDMI is not changed by this project.
+		[[ $name == *Headphones* || $name == *Speaker* || $name == pro-output-0 ]] || continue
+		[[ $rate == - ]] && rate=
+		allowed=$(rates_of "$allowed")
+		detail+=("$name: rate ${rate:-follows the stream}, allowed rates: ${allowed:-any}")
+		if [[ $suspend == 0 ]]; then
+			problems+=("$name never suspends (session.suspend-timeout-seconds = 0): the codec and the amplifiers stay powered")
+		fi
+		case $name in
+		*Headphones*)
+			hp=1
+			if [[ -n $rate ]]; then
+				problems+=("$name has a fixed rate ($rate): it cannot follow the stream rate")
+			elif [[ $allowed != "$HP_RATES" ]]; then
+				status=warn
+			fi
+			;;
+		*Speaker* | pro-output-0)
+			# The speaker amplifiers take 48 kHz only.
+			if [[ $allowed != 48000 || (-n $rate && $rate != 48000) ]]; then
+				problems+=("$name may run at other rates than 48 kHz; the speaker amplifiers take 48 kHz only")
+			fi
+			;;
+		esac
+	done <<<"$parsed"
+	if ((${#detail[@]} == 0)); then
+		result pipewire warn "No PipeWire output of this sound card in the session of $user"
+	elif ((${#problems[@]})); then
+		result pipewire fail "PipeWire outputs of $user" "${problems[@]}" "${detail[@]}" \
+			"Files in ~/.config/pipewire or ~/.config/wireplumber may override the settings;" \
+			"install.sh --move-user-overrides moves them aside."
+	elif [[ $status == ok ]]; then
+		if ((hp)); then
+			detail+=("headphones follow the stream rate")
+		else
+			detail+=("headphone output not active (speaker profile)")
+		fi
+		result pipewire ok "PipeWire outputs of $user" "${detail[@]}"
+	else
+		result pipewire warn "PipeWire rates differ from the settings of $NAME" "${detail[@]}" \
+			"Files in ~/.config/pipewire or ~/.config/wireplumber may override them."
+	fi
+}
+
+check_leftovers() {
+	local f found=() u real
+	declare -A seen=()
+	for f in /etc/modules-load.d/max98390-hda.conf /etc/modprobe.d/galaxybook-audio.conf \
+		/usr/local/sbin/max98390-hda-i2c-setup.sh /usr/local/bin/max98390-hda-i2c-setup.sh \
+		/usr/local/sbin/realtek-alc298-audio-init.sh /usr/local/bin/realtek-alc298-audio-init.sh; do
+		[[ -e $(rp "$f") ]] || continue
+		# /usr/local/sbin is a link to bin on some systems.
+		real=$(readlink -f "$(rp "$f")")
+		[[ -n ${seen[$real]:-} ]] && continue
+		seen[$real]=1
+		found+=("$f")
+	done
+	for u in max98390-hda-i2c-setup.service max98390-hda-check-upstream.service \
+		galaxybook-audio.service galaxybook-audio-resume.service; do
+		[[ -e $(rp "/etc/systemd/system/$u") ]] && found+=("/etc/systemd/system/$u")
+	done
+	for f in "$(rp /usr/src)"/max98390-hda-*; do
+		[[ -d $f ]] && found+=("${f#"$R"} (DKMS source)")
+	done
+	if ((${#found[@]})); then
+		result leftovers fail "Files of earlier workarounds are present" "${found[@]}" \
+			"Run install.sh again to remove them (with a backup)."
+	else
+		result leftovers ok "No files of earlier workarounds"
+	fi
+}
+
+# mok_cert: the certificate DKMS signs with: the one recorded at
+# installation, else the DKMS configuration, else the DKMS defaults.
+mok_cert() {
+	local c f v
+	c=$(setting mok_cert)
+	if [[ -z $c ]]; then
+		for f in "$(rp /etc/dkms/framework.conf)" "$(rp /etc/dkms/framework.conf.d)"/*.conf; do
+			[[ -r $f ]] || continue
+			v=$(sed -n 's/^[[:space:]]*mok_certificate=["'\'']\{0,1\}\([^"'\'']*\).*/\1/p' "$f" | tail -n1)
+			[[ -n $v ]] && c=$v
+		done
+	fi
+	if [[ -z $c ]]; then
+		if [[ -e $(rp /var/lib/shim-signed/mok/MOK.der) ]]; then
+			c=/var/lib/shim-signed/mok/MOK.der
+		else
+			c=/var/lib/dkms/mok.pub
+		fi
+	fi
+	printf '%s' "$c"
+}
+
+check_secure_boot() {
+	local state signer
+	have mokutil || return 0
+	state=$(x mokutil --sb-state 2>/dev/null || true)
+	[[ $state == *"SecureBoot enabled"* ]] || {
+		result secureboot info "Secure Boot is disabled"
+		return
+	}
+	signer=$(x modinfo -F signer "$MODULE" 2>/dev/null | head -n1 || true)
+	if [[ -d $(rp "/sys/module/$MODULE") ]]; then
+		result secureboot ok "Secure Boot is enabled; $MODULE is signed and loaded" "signer: ${signer:-unknown}"
+	elif [[ -z $signer ]]; then
+		result secureboot fail "Secure Boot is enabled but $MODULE is not signed"
+	else
+		result secureboot fail "Secure Boot is enabled; $MODULE is signed by '$signer' but not loaded" \
+			"Is the DKMS key enrolled? Check with: mokutil --test-key $(mok_cert)"
+	fi
+}
+
+check_user_overrides() {
+	local user home f line n found=()
+	user=$(session_user) || return 0
+	home=$(getent passwd "$user" 2>/dev/null | cut -d: -f6) || return 0
+	[[ -n ${GB4_USER_HOME:-} ]] && home=$GB4_USER_HOME
+	[[ -n $home ]] || return 0
+	for f in "$(rp "$home")"/.config/pipewire/pipewire.conf "$(rp "$home")"/.config/pipewire/*.conf.d/*.conf \
+		"$(rp "$home")"/.config/wireplumber/wireplumber.conf "$(rp "$home")"/.config/wireplumber/wireplumber.conf.d/*.conf \
+		"$(rp "$home")"/.config/wireplumber/*.lua.d/*.lua; do
+		[[ -r $f ]] || continue
+		n=0
+		while IFS= read -r line; do
+			n=$((n + 1))
+			[[ $line =~ ^[[:space:]]*(#|--) ]] && continue
+			[[ $line =~ default\.clock\.(rate|allowed-rates|force-rate)|audio\.(rate|allowed-rates)|session\.suspend-timeout-seconds ]] &&
+				found+=("${f#"$R"}:$n: ${line#"${line%%[![:space:]]*}"}")
+		done <"$f"
+	done
+	if ((${#found[@]})); then
+		result user-config warn "User settings that override $NAME" "${found[@]}"
+	fi
+}
+
+check_hardware
+check_installed
+check_module
+check_amps
+check_power
+check_topology
+check_firmware
+check_pcm
+check_pipewire
+check_secure_boot
+check_leftovers
+check_user_overrides
+
+if ((JSON)); then
+	print_json
+else
+	print_text
+fi
+((FAILS == 0))

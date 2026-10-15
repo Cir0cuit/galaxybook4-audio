@@ -1,0 +1,44 @@
+Subject: [PATCH] topology2: passthrough HDA: hi-res analog playback rates
+
+Galaxy Book4 Ultra variant of the HDA passthrough configuration.
+
+- Include the TDFB component class. The DMIC0 enhanced capture pipeline
+  (DMIC0_ENHANCED_CAPTURE=true) instantiates a tdfb widget. The "mix" and
+  "efx" HDA configurations include the class on their first line, the
+  passthrough one does not, so building it with DMICs fails with
+  "No Class definition found for Class.Widget.tdfb".
+
+- Advertise 44100, 48000, 96000 and 192000 Hz on the "HDA Analog" playback
+  PCM and 44100 and 48000 Hz on its capture PCM. Without a "rates" line the
+  pcm_caps class default of 48000 Hz applies. These are the rates the
+  Realtek ALC298 converters report (DAC nodes 0x02/0x03: 44.1/48/96/192 kHz;
+  ADC nodes 0x08/0x09: 44.1/48 kHz). 88.2 and 176.4 kHz are deliberately
+  not listed: with ChainDMA neither the kernel nor the firmware checks the
+  rate against the codec, so an unsupported rate would be programmed as is.
+
+Applies to thesofproject/sof v2.14.1 with "patch -p1" from the source root.
+---
+--- a/tools/topology/topology2/cavs-passthrough-hda.conf
++++ b/tools/topology/topology2/cavs-passthrough-hda.conf
+@@ -1,3 +1,5 @@
++<include/components/tdfb.conf>
++
+ Define {
+ 	ANALOG_PLAYBACK_PCM		'Analog Playback'
+ 	ANALOG_CAPTURE_PCM		'Analog Capture'
+@@ -324,6 +326,7 @@
+ 		Object.PCM.pcm_caps.1 {
+ 			direction	"playback"
+ 			name $ANALOG_PLAYBACK_PCM
++			rates		'44100,48000,96000,192000'
+ 			IncludeByKey.CODEC_HDA_CHAIN_DMA {
+ 				"true" {
+ 					formats 'S32_LE,S16_LE'
+@@ -336,6 +339,7 @@
+ 		Object.PCM.pcm_caps.2 {
+ 			direction	"capture"
+ 			name $ANALOG_CAPTURE_PCM
++			rates		'44100,48000'
+ 			IncludeByKey.CODEC_HDA_CHAIN_DMA {
+ 				"true" {
+ 					formats 'S32_LE,S16_LE'

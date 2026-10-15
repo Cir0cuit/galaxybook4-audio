@@ -1,0 +1,44 @@
+max98390-galaxybook: credits and data sources
+=============================================
+
+The driver code in this directory is licensed under the GNU General Public
+License, version 2 (SPDX: GPL-2.0). It contains or is based on the following
+GPL-2.0 work.
+
+Amplifier programming data
+--------------------------
+The amplifier set-up sequence, the two DSM parameter blocks (woofer and
+tweeter, registers 0x2050..0x23e0), the DSM volume values and the mapping of
+I2C addresses to speaker positions in galaxybook-models.c are taken from the
+MAX98390 HDA side-codec driver by Kevin Cuperus, proposed in
+thesofproject/linux pull request #5616 ("Sound support for the Samsung Galaxy
+Book 4"), as of its commit "Put the new biquads from the official Samsung
+firmware in the firmware blob":
+
+    https://github.com/thesofproject/linux/pull/5616
+
+That commit replaced the filter coefficients (0x2100..0x22df) with values
+taken from Samsung's Windows driver. The other fields of the DSM blocks come
+from the ChromeOS parameter file the pull request started from.
+
+The DSM volume values are the ones that pull request writes: 0 dB for the
+woofers and -9.5 dB for the tweeters. The tweeter value also appears in the
+"Samsung V2" amplifier table of sound/hda/codecs/realtek/alc269.c in the
+Linux kernel, where the woofers are set to -6 dB instead of 0 dB. The
+balance between woofers and tweeters has not been verified by measurement on
+this model; the module parameters woofer_volume and tweeter_volume change
+it.
+
+Register map and power sequence
+-------------------------------
+Register addresses, the readable register ranges and the reset settle time
+follow the Linux ASoC driver sound/soc/codecs/max98390.c (Copyright (C) 2020
+Maxim Integrated Products). The power-up order (GLOBAL_EN off, SPK_EN and
+DSP_GLOBAL_EN off, DSM block, DSP_GLOBAL_EN and SPK_EN on) follows the
+MAX98390 datasheet. After that, the output is switched with GLOBAL_EN only,
+the one enable bit the datasheet allows to change while the device runs.
+
+Instantiation from ACPI
+-----------------------
+Creating I2C clients for the extra I2cSerialBus resources of one ACPI node
+follows drivers/platform/x86/serial-multi-instantiate.c in the Linux kernel.

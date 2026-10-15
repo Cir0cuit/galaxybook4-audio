@@ -1,0 +1,21 @@
+galaxybook4-audio: credits and third-party material
+===================================================
+
+Amplifier driver (kernel/)
+--------------------------
+GPL-2.0. The amplifier set-up data comes from the MAX98390 HDA side-codec
+driver by Kevin Cuperus (thesofproject/linux pull request #5616), and the
+register map from the Linux ASoC MAX98390 driver (Copyright (C) 2020 Maxim
+Integrated Products). Details are in kernel/NOTICE.
+
+SOF topology (topology/)
+------------------------
+sof-hda-generic-2ch-galaxybook4.tplg is built from the topology sources of
+Sound Open Firmware v2.14.1 (https://github.com/thesofproject/sof), with the
+patch in topology/patches/. Those sources are licensed under the BSD
+3-clause license; the license text is in topology/LICENSE-SOF.
+
+Everything else
+---------------
+The installer, the check tool, the configuration files and the tests are
+licensed under the GNU General Public License, version 2 (LICENSE).
