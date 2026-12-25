@@ -1,9 +1,11 @@
 # galaxybook4-audio
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.webp">
-  <img src="docs/hero-light.webp" alt="galaxybook4-audio: all four speakers of the Galaxy Book4 Ultra on Linux, and headphones at the sample rate of the music" width="100%">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.webp">
+    <img src="docs/hero-light.webp" alt="galaxybook4-audio: all four speakers of the Galaxy Book4 Ultra on Linux, and headphones at the sample rate of the music" width="100%">
+  </picture>
+</p>
 
 [![Samsung Galaxy Book4 Ultra, model 960XGL](https://img.shields.io/badge/Galaxy%20Book4%20Ultra-960XGL-1428a0?logo=samsung&logoColor=white)](#requirements)
 [![Linux kernel 6.8 or later](https://img.shields.io/badge/Linux%20kernel-6.8%2B-f5a800?logo=linux&logoColor=white)](#requirements)
