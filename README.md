@@ -74,9 +74,10 @@ again.
 - **Speakers.** The Galaxy Book4 Ultra drives its two woofers and two
   tweeters with four Maxim MAX98390 amplifiers. Current kernels have no driver
   for them on this model, so the speakers are silent. This project adds one,
-  built for your kernel with DKMS. It programs the amplifiers with the speaker
-  filter settings from Samsung's Windows driver, switches them on only while
-  sound plays, and keeps them working across suspend.
+  built for your kernel with DKMS. It programs the amplifiers with the
+  filter, level and coil temperature protection settings of Samsung's Windows
+  driver for this model and reads them back. The speakers switch on only while
+  sound plays, and only if all four amplifiers passed this check.
 - **Headphones in hi-res.** The audio DSP of this laptop normally converts
   everything to 48 kHz. This project installs a DSP configuration (an SOF
   topology) that sends the headphone output to the codec unchanged, so a
@@ -85,10 +86,15 @@ again.
 - **Speakers stay at 48 kHz.** The speaker amplifiers support at most 48 kHz.
   PipeWire is set up so that the headphone output follows the music and the
   speaker output stays at 48 kHz.
-- **Volume without touching the samples.** The volume control sets the
-  codec's output amplifier in 0.5 dB steps and nothing else, so playback stays
-  bit-perfect at any volume. The volume slider therefore moves in even 0.5 dB
-  steps: 100% is 0 dB and 50% is about -32 dB.
+- **Volume without touching the samples.** The volume slider sets only the
+  codec's output amplifier. The system does not recalculate the samples to
+  change the volume, so no quality is lost at low volume and headphone
+  playback stays bit-perfect at any setting. The amplifier moves in even
+  0.5 dB steps, and the slider follows it in a straight line, without a volume
+  curve: 100% is 0 dB, 70% is -19 dB and 50% is about -32 dB. This feels
+  different from Windows: the lower half of the slider is quiet, and normal
+  listening levels are in the upper half. It takes some getting used to, but
+  the full volume range is there.
 
 To keep playback bit-perfect, play through PipeWire. Players that offer an
 "exclusive" or "bit-perfect" mode that opens the sound card directly bypass
@@ -98,7 +104,7 @@ speakers are no longer held at 48 kHz.
 ## Check
 
 ```
-sudo galaxybook4-audio-check
+sudo /usr/local/sbin/galaxybook4-audio-check
 ```
 
 It reports whether the amplifier driver is loaded and bound to all four

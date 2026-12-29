@@ -27,7 +27,8 @@
  *  - resumes every supplier before it runs the consumer's runtime_resume
  *    callback: __rpm_callback() calls rpm_get_suppliers(), which calls
  *    pm_runtime_get_sync() on each supplier, before invoking the callback.
- *    The amplifiers are therefore on before the codec starts a stream.
+ *    The amplifiers are therefore checked before the codec starts a stream;
+ *    the last check releases all outputs (see "Amplifier state").
  *  - releases the supplier references only after the consumer's
  *    runtime_suspend callback has returned successfully
  *    (__rpm_put_suppliers() after the callback, then rpm_suspend_suppliers()
@@ -52,25 +53,37 @@
  * already have probed, and it is removed and re-created when the sound
  * driver stack is reloaded. A notifier on the HDA bus therefore creates the
  * links when a matching codec appears and removes them before it goes away.
- * If no matching codec appears within GB_AMP_CODEC_TIMEOUT_MS of probe, the
- * amplifiers are kept on so that the speakers never stay silent.
+ * Without a matching codec the amplifiers stay off; if none has appeared
+ * GB_AMP_CODEC_TIMEOUT_MS after probe, an error is logged.
  *
  * Amplifier state
  * ---------------
- * The register set-up is not cached. It is written in full at probe. Each
- * time the output is switched on, a quick read-back of a few programmed
- * registers checks that the amplifier kept it; it is written again if the
- * amplifier lost it (for example after hibernation or a suspend mode that
- * removes power), or after any failed bus transfer.
+ * The register set-up is not cached. It is written in full at probe and read
+ * back completely, filters included, before the amplifier's DSP is enabled.
+ * Each time the output is switched on, a short read-back of the settings that
+ * matter for the format, the level and the speaker protection checks that the
+ * amplifier kept them; the full set-up runs again if the amplifier lost them
+ * (for example after hibernation or a suspend mode that removes power), or
+ * after any failed bus transfer.
+ *
+ * No output is switched on unless every amplifier of the model has passed its
+ * check since it was last suspended (gb_group.verified). An amplifier that
+ * fails takes the others down with it (gb_sync_work_fn()). The speakers then
+ * stay off until the failed amplifier passes a later check. It is checked when
+ * the codec resumes after both have been runtime suspended, and after a system
+ * sleep. With force_on, or with HDA power saving off, only a system sleep or a
+ * reload of the module checks it again.
  */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/acpi.h>
+#include <linux/bitops.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dmi.h>
 #include <linux/i2c.h>
+#include <linux/ktime.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -89,22 +102,31 @@
 #define GB_AMP_DRV_NAME			"max98390-galaxybook"
 #define GB_AMP_AUTOSUSPEND_MS		1000
 #define GB_AMP_CODEC_TIMEOUT_MS		60000
+/* Interval for switching off an amplifier that did not respond to it. */
+#define GB_AMP_OFF_RETRY_MS		1000
+/* Attempts to switch it off when the driver is removed. */
+#define GB_AMP_REMOVE_TRIES		5
+/*
+ * Time from GLOBAL_EN = 0 to the next GLOBAL_EN = 1. The datasheet asks for
+ * at least 6 ms with volume ramp-down enabled; the ramp takes 8 ms.
+ */
+#define GB_AMP_OFF_ON_MS		10
 /* Revision found on all amplifiers of the supported models. */
 #define GB_AMP_REV_ID_TESTED		0x42
 
 static bool force_on;
 module_param(force_on, bool, 0444);
-MODULE_PARM_DESC(force_on, "Keep the amplifiers on at all times (diagnostics; default: off)");
+MODULE_PARM_DESC(force_on, "Keep the amplifiers on at all times once all of them passed their checks (diagnostics; default: off)");
 
 static int woofer_volume = -1;
 module_param(woofer_volume, int, 0444);
 MODULE_PARM_DESC(woofer_volume,
-		 "Woofer DSM volume code: level = code / 2 - 80 dB, 160 = 0 dB, max 184 (default: -1 = model value)");
+		 "Lower woofer DSM volume code: level = code / 2 - 80 dB, at most the model value (default: -1 = model value)");
 
 static int tweeter_volume = -1;
 module_param(tweeter_volume, int, 0444);
 MODULE_PARM_DESC(tweeter_volume,
-		 "Tweeter DSM volume code: level = code / 2 - 80 dB, 160 = 0 dB, max 184 (default: -1 = model value)");
+		 "Lower tweeter DSM volume code: level = code / 2 - 80 dB, at most the model value (default: -1 = model value)");
 
 struct gb_amp {
 	struct device *dev;
@@ -117,19 +139,24 @@ struct gb_amp {
 	/* Serialises register sequences; protects the fields up to @codec. */
 	struct mutex hw_lock;
 	bool hw_ready;
+	/* True until a switch-off has succeeded. */
 	bool output_on;
+	/* The last switch-off failed; gb_off_retry_work_fn() repeats it. */
+	bool off_failed;
+	ktime_t off_time;
 	bool shutdown;
+	/* Resumed for the codec and not suspended since. */
+	bool requested;
 	/* Between the .prepare and .resume (or .complete) callbacks. */
 	bool sleeping;
-	/* A fallback or force_on reference keeps the amplifier on. */
+	/* A force_on reference keeps the amplifier on. */
 	bool hold;
 	/* The linked codec; set while the device link exists. */
 	struct device *codec;
 
 	/* Protected by gb_group.lock. */
 	bool linked;
-	bool held_fallback;
-	bool held_param;
+	bool held;
 
 	/* Clients created from the ACPI node; used by the first amplifier only. */
 	struct i2c_client *siblings[GB_AMP_MAX_AMPS];
@@ -146,8 +173,19 @@ static struct {
 	struct gb_amp *amps[GB_AMP_MAX_AMPS];
 	unsigned int num_amps;
 	struct device *codec;
-	bool fallback;
-	struct delayed_work fallback_work;
+	/* All amplifiers have had their chance to probe. */
+	bool complete;
+	/* Last state reported by gb_group_sync(). */
+	enum { GB_SPEAKERS_UNKNOWN, GB_SPEAKERS_READY, GB_SPEAKERS_BLOCKED } state;
+	struct delayed_work codec_timeout_work;
+	/*
+	 * Not under @lock, one bit per amplifier. @verified: passed its check
+	 * since it was last suspended. @failed: did not pass its last check.
+	 */
+	unsigned long verified;
+	unsigned long failed;
+	struct work_struct sync_work;
+	struct delayed_work off_retry_work;
 } gb_group = {
 	.lock = __MUTEX_INITIALIZER(gb_group.lock),
 };
@@ -195,160 +233,246 @@ static int gb_amp_read_rev(struct gb_amp *amp, unsigned int *rev)
 	return 0;
 }
 
-/* DSM volume for this amplifier: the module parameter, else the model value. */
+/*
+ * DSM volume for this amplifier: the module parameter, else the model value.
+ * The parameter can only lower the level.
+ */
 static unsigned int gb_amp_dsm_volume(const struct gb_amp *amp)
 {
 	int vol = amp->desc->role == GB_AMP_TWEETER ? tweeter_volume : woofer_volume;
 
-	return vol < 0 ? amp->desc->dsm_volume : vol;
+	return vol < 0 ? amp->desc->dsm_volume :
+			 min_t(unsigned int, vol, amp->desc->dsm_volume);
 }
 
-/* Look up the value the model's init sequence writes to @reg. */
-static bool gb_amp_init_value(const struct gb_amp_model *model,
-			      unsigned int reg, unsigned int *val)
+/*
+ * Look up the value that gb_amp_hw_init() leaves in @reg before it enables
+ * the DSP. Returns false for a register that is not programmed.
+ */
+static bool gb_amp_expected(const struct gb_amp *amp, unsigned int reg,
+			    unsigned int *val)
 {
-	bool found = false;
+	const struct gb_amp_model *model = amp->model;
+	const struct gb_amp_desc *desc = amp->desc;
 	unsigned int i;
 
+	switch (reg) {
+	case MAX98390_PCM_RX_EN_A:
+		*val = BIT(desc->pcm_channel);
+		return true;
+	case MAX98390_PCM_CH_SRC_1:
+		*val = desc->pcm_channel;
+		return true;
+	case MAX98390_DSM_VOL_CTRL:
+		*val = gb_amp_dsm_volume(amp);
+		return true;
+	}
+
+	for (i = 0; i < desc->cfg_len; i++) {
+		if (desc->cfg[i].reg == reg) {
+			*val = desc->cfg[i].def;
+			return true;
+		}
+	}
 	for (i = 0; i < model->init_seq_len; i++) {
 		if (model->init_seq[i].reg == reg) {
 			*val = model->init_seq[i].def;
-			found = true;
+			return true;
 		}
 	}
 
-	return found;
+	return false;
 }
 
-/*
- * Check a few registers that hold their programmed value until the device
- * is reset or loses power. Returns 1 if the configuration is intact, 0 if it
- * was lost, or a negative error code.
- */
-static int gb_amp_hw_intact(struct gb_amp *amp)
+/* Compare one register. Returns 1 if it matches, 0 if not, or an error. */
+static int gb_amp_check_reg(struct gb_amp *amp, unsigned int reg,
+			    unsigned int expect)
 {
-	static const unsigned int pcm_regs[] = {
-		MAX98390_PCM_MODE_CFG,
-		MAX98390_PCM_MASTER_MODE,
-		MAX98390_PCM_CLK_SETUP,
-		MAX98390_PCM_SR_SETUP,
-	};
-	const struct gb_amp_desc *desc = amp->desc;
-	u8 pcm[ARRAY_SIZE(pcm_regs)];
-	unsigned int val, expect, i;
-	int ret;
-
-	ret = regmap_bulk_read(amp->regmap, MAX98390_PCM_MODE_CFG, pcm,
-			       ARRAY_SIZE(pcm));
-	if (ret)
-		return ret;
-
-	for (i = 0; i < ARRAY_SIZE(pcm_regs); i++) {
-		if (gb_amp_init_value(amp->model, pcm_regs[i], &expect) &&
-		    pcm[i] != expect)
-			return 0;
-	}
-
-	ret = regmap_read(amp->regmap, MAX98390_PCM_CH_SRC_1, &val);
-	if (ret)
-		return ret;
-	if (val != desc->pcm_channel)
-		return 0;
-
-	ret = regmap_read(amp->regmap, MAX98390_DSM_VOL_CTRL, &val);
-	if (ret)
-		return ret;
-	if (val != gb_amp_dsm_volume(amp))
-		return 0;
-
-	ret = regmap_read(amp->regmap, MAX98390_DSP_GLOBAL_EN, &val);
-	if (ret)
-		return ret;
-	if (val != 0x01)
-		return 0;
-
-	ret = regmap_read(amp->regmap, MAX98390_AMP_EN, &val);
-	if (ret)
-		return ret;
-
-	return val == MAX98390_AMP_EN_ON;
-}
-
-/*
- * Part of the DSM block that the DSP does not update and that therefore reads
- * back as written (DRC timing and thermal protection settings), plus the last
- * register of the block. Comparing them catches a burst write that did not
- * land where intended.
- */
-#define GB_DSM_CHECK_START	0x2380
-#define GB_DSM_CHECK_END	0x239b
-
-static int gb_amp_dsm_check(struct gb_amp *amp)
-{
-	const u8 *dsm = amp->desc->dsm;
-	u8 buf[GB_DSM_CHECK_END - GB_DSM_CHECK_START + 1];
 	unsigned int val;
 	int ret;
 
-	ret = regmap_bulk_read(amp->regmap, GB_DSM_CHECK_START, buf, sizeof(buf));
+	ret = regmap_read(amp->regmap, reg, &val);
 	if (ret)
 		return ret;
-	if (memcmp(buf, dsm + (GB_DSM_CHECK_START - MAX98390_DSM_START), sizeof(buf)))
+	if (val == expect)
 		return 1;
 
-	ret = regmap_read(amp->regmap, MAX98390_DSM_END, &val);
-	if (ret)
-		return ret;
-
-	return val != dsm[MAX98390_DSM_SIZE - 1];
+	dev_dbg(amp->dev, "register 0x%04x is 0x%02x, expected 0x%02x\n",
+		reg, val, expect);
+	return 0;
 }
 
+/* Registers compared by gb_amp_hw_intact(), in addition to the enable bits. */
+static const u16 gb_amp_intact_regs[] = {
+	MAX98390_CLK_MON,
+	MAX98390_PCM_RX_EN_A,
+	MAX98390_PCM_CH_SRC_1,
+	MAX98390_PCM_MODE_CFG,
+	MAX98390_PCM_MASTER_MODE,
+	MAX98390_PCM_CLK_SETUP,
+	MAX98390_PCM_SR_SETUP,
+	MAX98390_SPK_GAIN,
+	MAX98390_MEAS_EN,
+	MAX98390_TPROT_THRESH_0,
+	MAX98390_TPROT_THRESH_1,
+	MAX98390_TPROT_ROOM_TEMP_0,
+	MAX98390_TPROT_ROOM_TEMP_1,
+	MAX98390_TPROT_RECIP_RDC_0,
+	MAX98390_TPROT_RECIP_RDC_1,
+	MAX98390_TPROT_RECIP_RDC_2,
+	MAX98390_TPROT_ATTN,
+	MAX98390_DSM_VOL_CTRL,
+	MAX98390_DSMIG_EN,
+};
+
 /*
- * Write the DSM block in one burst; the device auto-increments the register
- * address. If the block does not read back, write it one register at a time.
+ * Check the settings for format, level and protection. They hold their value
+ * until the device is reset or loses power. The filters are not included:
+ * they read as zero while the DSP is enabled, and are lost only together with
+ * the other registers. Returns 1 if the configuration is intact, 0 if it was
+ * lost, or a negative error code.
  */
-static int gb_amp_dsm_write(struct gb_amp *amp)
+static int gb_amp_hw_intact(struct gb_amp *amp)
 {
-	const u8 *dsm = amp->desc->dsm;
-	unsigned int i;
+	unsigned int expect, i;
 	int ret;
 
-	ret = regmap_bulk_write(amp->regmap, MAX98390_DSM_START, dsm,
-				MAX98390_DSM_SIZE);
-	if (ret)
-		return ret;
+	for (i = 0; i < ARRAY_SIZE(gb_amp_intact_regs); i++) {
+		if (!gb_amp_expected(amp, gb_amp_intact_regs[i], &expect))
+			continue;
+		ret = gb_amp_check_reg(amp, gb_amp_intact_regs[i], expect);
+		if (ret <= 0)
+			return ret;
+	}
 
-	ret = gb_amp_dsm_check(amp);
+	ret = gb_amp_check_reg(amp, MAX98390_DSP_GLOBAL_EN, 0x01);
 	if (ret <= 0)
 		return ret;
 
-	dev_warn_once(amp->dev,
-		      "DSM burst write did not read back; writing one register at a time\n");
-	for (i = 0; i < MAX98390_DSM_SIZE; i++) {
-		ret = regmap_write(amp->regmap, MAX98390_DSM_START + i, dsm[i]);
+	return gb_amp_check_reg(amp, MAX98390_AMP_EN, MAX98390_AMP_EN_ON);
+}
+
+/* The registers of one filter, in the byte order of the device. */
+static void gb_amp_filter_bytes(const struct gb_amp_filter *filter, u8 *buf)
+{
+	unsigned int i;
+
+	for (i = 0; i < GB_AMP_FILTER_COEFS; i++) {
+		buf[4 * i] = 0x00;
+		buf[4 * i + 1] = filter->coef[i];
+		buf[4 * i + 2] = filter->coef[i] >> 8;
+		buf[4 * i + 3] = filter->coef[i] >> 16;
+	}
+}
+
+/*
+ * The device auto-increments the register address, so each coefficient is
+ * written from its lowest to its highest byte, as the datasheet requires.
+ */
+static int gb_amp_write_filters(struct gb_amp *amp)
+{
+	const struct gb_amp_desc *desc = amp->desc;
+	u8 buf[GB_AMP_FILTER_SIZE];
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < desc->num_filters; i++) {
+		gb_amp_filter_bytes(&desc->filters[i], buf);
+		ret = regmap_bulk_write(amp->regmap, desc->filters[i].reg, buf,
+					sizeof(buf));
 		if (ret)
 			return ret;
 	}
 
-	ret = gb_amp_dsm_check(amp);
-	if (ret > 0) {
-		dev_warn(amp->dev, "%s: DSM parameters do not read back as written\n",
-			 amp->desc->name);
-		ret = 0;
-	}
+	return 0;
+}
 
-	return ret;
+static int gb_amp_verify_reg(struct gb_amp *amp, unsigned int reg)
+{
+	unsigned int expect;
+	int ret;
+
+	if (!gb_amp_expected(amp, reg, &expect))
+		return -EINVAL;
+
+	ret = gb_amp_check_reg(amp, reg, expect);
+	if (ret)
+		return ret < 0 ? ret : 0;
+
+	dev_err_ratelimited(amp->dev, "%s: register 0x%04x does not read back as written\n",
+			    amp->desc->name, reg);
+	return -EIO;
 }
 
 /*
- * Reset the amplifier and program it from the model table. The speaker
- * output is left off. Called with hw_lock held.
+ * Read back everything that was programmed. The DSP and the output must be
+ * off, otherwise the filters read as zero.
+ */
+static int gb_amp_verify(struct gb_amp *amp)
+{
+	const struct gb_amp_model *model = amp->model;
+	const struct gb_amp_desc *desc = amp->desc;
+	u8 expect[GB_AMP_FILTER_SIZE], buf[GB_AMP_FILTER_SIZE];
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < model->init_seq_len; i++) {
+		ret = gb_amp_verify_reg(amp, model->init_seq[i].reg);
+		if (ret)
+			return ret;
+	}
+
+	for (i = 0; i < desc->cfg_len; i++) {
+		ret = gb_amp_verify_reg(amp, desc->cfg[i].reg);
+		if (ret)
+			return ret;
+	}
+
+	ret = gb_amp_verify_reg(amp, MAX98390_PCM_RX_EN_A);
+	if (ret)
+		return ret;
+	ret = gb_amp_verify_reg(amp, MAX98390_PCM_CH_SRC_1);
+	if (ret)
+		return ret;
+	ret = gb_amp_verify_reg(amp, MAX98390_DSM_VOL_CTRL);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < desc->num_filters; i++) {
+		gb_amp_filter_bytes(&desc->filters[i], expect);
+		memset(buf, 0xff, sizeof(buf));
+		ret = regmap_bulk_read(amp->regmap, desc->filters[i].reg, buf,
+				       sizeof(buf));
+		if (ret)
+			return ret;
+		if (memcmp(buf, expect, sizeof(buf))) {
+			dev_err_ratelimited(amp->dev,
+					    "%s: filter at 0x%04x does not read back as written\n",
+					    desc->name, desc->filters[i].reg);
+			return -EIO;
+		}
+	}
+
+	return 0;
+}
+
+/* Withdraw the amplifier's check result; the others must not play then. */
+static void gb_amp_unverify(struct gb_amp *amp)
+{
+	if (test_and_clear_bit(amp->index, &gb_group.verified))
+		schedule_work(&gb_group.sync_work);
+}
+
+/*
+ * Reset the amplifier, program it from the model table and verify it. The
+ * speaker output is left off. Called with hw_lock held.
  *
  * The register order follows the datasheet's power-up sequence: with
- * GLOBAL_EN (EN) at 0, clear SPK_EN and DSP_GLOBAL_EN, write the DSM block
- * and volume, then set DSP_GLOBAL_EN and SPK_EN. These are static bits that
- * must not change while EN is set, so they are written only here, and the
- * output is switched on and off with EN alone (gb_amp_output_on/off()).
+ * GLOBAL_EN (EN) at 0, clear SPK_EN and DSP_GLOBAL_EN, write the
+ * configuration and the filters, then set DSP_GLOBAL_EN and SPK_EN. These are
+ * static bits that must not change while EN is set, so they are written only
+ * here, and the output is switched on and off with EN alone
+ * (gb_amp_output_on/off()).
  */
 static int gb_amp_hw_init(struct gb_amp *amp)
 {
@@ -358,21 +482,40 @@ static int gb_amp_hw_init(struct gb_amp *amp)
 	int ret;
 
 	amp->hw_ready = false;
-	/* The software reset clears GLOBAL_EN. */
-	amp->output_on = false;
+	gb_amp_unverify(amp);
 
 	ret = gb_amp_read_rev(amp, &rev);
 	if (ret)
 		goto err;
 
+	/* The software reset clears GLOBAL_EN. */
 	ret = regmap_write(amp->regmap, MAX98390_SOFTWARE_RESET, 0x01);
 	if (ret)
 		goto err;
+	amp->output_on = false;
+	amp->off_failed = false;
 	/* Reset settle time, as used by the ASoC MAX98390 driver. */
 	msleep(20);
 
+	ret = regmap_write(amp->regmap, MAX98390_GLOBAL_EN, 0x00);
+	if (ret)
+		goto err;
+	/* Let the output stage settle, as the datasheet asks. */
+	msleep(50);
+	ret = regmap_write(amp->regmap, MAX98390_AMP_EN, MAX98390_AMP_EN_OFF);
+	if (ret)
+		goto err;
+	ret = regmap_write(amp->regmap, MAX98390_DSP_GLOBAL_EN, 0x00);
+	if (ret)
+		goto err;
+
 	ret = regmap_multi_reg_write(amp->regmap, model->init_seq,
 				     model->init_seq_len);
+	if (ret)
+		goto err;
+
+	ret = regmap_write(amp->regmap, MAX98390_PCM_RX_EN_A,
+			   BIT(desc->pcm_channel));
 	if (ret)
 		goto err;
 
@@ -381,13 +524,20 @@ static int gb_amp_hw_init(struct gb_amp *amp)
 	if (ret)
 		goto err;
 
-	/* The DSP is still disabled here, so the block reads back unchanged. */
-	ret = gb_amp_dsm_write(amp);
+	ret = regmap_multi_reg_write(amp->regmap, desc->cfg, desc->cfg_len);
 	if (ret)
 		goto err;
 
 	ret = regmap_write(amp->regmap, MAX98390_DSM_VOL_CTRL,
 			   gb_amp_dsm_volume(amp));
+	if (ret)
+		goto err;
+
+	ret = gb_amp_write_filters(amp);
+	if (ret)
+		goto err;
+
+	ret = gb_amp_verify(amp);
 	if (ret)
 		goto err;
 
@@ -407,6 +557,7 @@ static int gb_amp_hw_init(struct gb_amp *amp)
 	}
 
 	amp->hw_ready = true;
+	clear_bit(amp->index, &gb_group.failed);
 	dev_dbg(amp->dev, "programmed (rev 0x%02x)\n", rev);
 
 	return 0;
@@ -418,31 +569,86 @@ err:
 }
 
 /*
- * Speaker output on and off. GLOBAL_EN has no write restriction; clearing it
- * is a software shutdown that keeps the configuration, so setting it again
- * brings the amplifier back as programmed by gb_amp_hw_init().
+ * Speaker output on and off. GLOBAL_EN may be changed while the device runs;
+ * clearing it is a software shutdown that keeps the configuration, so setting
+ * it again brings the amplifier back as programmed by gb_amp_hw_init().
  */
 static int gb_amp_output_on(struct gb_amp *amp)
 {
+	s64 since_off = ktime_us_delta(ktime_get(), amp->off_time);
+
+	if (since_off < GB_AMP_OFF_ON_MS * USEC_PER_MSEC)
+		fsleep(GB_AMP_OFF_ON_MS * USEC_PER_MSEC - since_off);
+
+	/* Even a write that reports an error may have reached the device. */
+	amp->output_on = true;
+
 	return regmap_write(amp->regmap, MAX98390_GLOBAL_EN, 0x01);
 }
 
 static int gb_amp_output_off(struct gb_amp *amp)
 {
-	return regmap_write(amp->regmap, MAX98390_GLOBAL_EN, 0x00);
+	int ret;
+
+	ret = regmap_write(amp->regmap, MAX98390_GLOBAL_EN, 0x00);
+	amp->off_time = ktime_get();
+	if (!ret) {
+		amp->output_on = false;
+		amp->off_failed = false;
+	}
+
+	return ret;
+}
+
+/* Whether every amplifier of the model is verified. */
+static bool gb_group_verified(const struct gb_amp_model *model)
+{
+	unsigned long all = BIT(model->num_amps) - 1;
+
+	return (READ_ONCE(gb_group.verified) & all) == all;
 }
 
 /*
- * Make sure the amplifier is programmed, then switch its output on.
- * Called with hw_lock held. Errors are logged and reported to the caller,
- * which must not pass them on to the codec's resume path.
+ * Switch off an amplifier in an unknown state. If GLOBAL_EN cannot be
+ * cleared, try a software reset, which clears it too. If that fails as well,
+ * gb_off_retry_work_fn() repeats the attempt. Called with hw_lock held.
  */
-static int gb_amp_power_up(struct gb_amp *amp)
+static void gb_amp_force_off(struct gb_amp *amp)
 {
 	int ret;
 
-	if (amp->shutdown)
-		return 0;
+	amp->hw_ready = false;
+	set_bit(amp->index, &gb_group.failed);
+	gb_amp_unverify(amp);
+
+	ret = gb_amp_output_off(amp);
+	if (!ret)
+		return;
+
+	ret = regmap_write(amp->regmap, MAX98390_SOFTWARE_RESET, 0x01);
+	if (!ret) {
+		amp->output_on = false;
+		amp->off_failed = false;
+		return;
+	}
+
+	if (!amp->output_on || amp->off_failed)
+		return;
+
+	amp->off_failed = true;
+	dev_err(amp->dev, "%s: cannot switch off: %d; trying again every %u ms\n",
+		amp->desc->name, ret, GB_AMP_OFF_RETRY_MS);
+	queue_delayed_work(system_freezable_wq, &gb_group.off_retry_work,
+			   msecs_to_jiffies(GB_AMP_OFF_RETRY_MS));
+}
+
+/*
+ * Make sure the amplifier is programmed and intact, and record the result in
+ * gb_group.verified. The output is not switched on. Called with hw_lock held.
+ */
+static int gb_amp_check(struct gb_amp *amp)
+{
+	int ret;
 
 	if (amp->hw_ready) {
 		ret = gb_amp_hw_intact(amp);
@@ -455,21 +661,46 @@ static int gb_amp_power_up(struct gb_amp *amp)
 
 	if (!amp->hw_ready) {
 		ret = gb_amp_hw_init(amp);
-		if (ret)
+		if (ret) {
+			gb_amp_force_off(amp);
+			/* Report it, also if nothing was verified before. */
+			schedule_work(&gb_group.sync_work);
 			return ret;
+		}
 	}
+
+	if (!test_and_set_bit(amp->index, &gb_group.verified))
+		schedule_work(&gb_group.sync_work);
+
+	return 0;
+}
+
+/* Called with hw_lock held and all amplifiers verified. */
+static void gb_amp_enable(struct gb_amp *amp)
+{
+	int ret;
 
 	ret = gb_amp_output_on(amp);
 	if (ret) {
-		amp->hw_ready = false;
 		dev_err_ratelimited(amp->dev, "%s: cannot switch on: %d\n",
 				    amp->desc->name, ret);
-		return ret;
+		gb_amp_force_off(amp);
 	}
+}
 
-	amp->output_on = true;
+/*
+ * Check the amplifier, and switch its output on if all amplifiers are
+ * verified. Otherwise the output stays off, and gb_group_sync() switches it on
+ * after the last amplifier has passed. Called with hw_lock held. Errors are
+ * logged; they must not reach the codec's resume path.
+ */
+static void gb_amp_power_up(struct gb_amp *amp)
+{
+	if (amp->shutdown || gb_amp_check(amp))
+		return;
 
-	return 0;
+	if (gb_group_verified(amp->model))
+		gb_amp_enable(amp);
 }
 
 /* Called with hw_lock held. */
@@ -477,13 +708,11 @@ static void gb_amp_power_down(struct gb_amp *amp)
 {
 	int ret;
 
-	amp->output_on = false;
 	ret = gb_amp_output_off(amp);
 	if (ret) {
-		/* State unknown: re-program before the next switch-on. */
-		amp->hw_ready = false;
-		dev_err_ratelimited(amp->dev, "%s: cannot switch off: %d\n",
+		dev_err_ratelimited(amp->dev, "%s: switch-off failed: %d\n",
 				    amp->desc->name, ret);
+		gb_amp_force_off(amp);
 	}
 }
 
@@ -514,9 +743,9 @@ static bool gb_amp_wanted(struct gb_amp *amp)
 		return true;
 
 	/*
-	 * pm_runtime_set_active() and pm_runtime_force_resume() on the codec
-	 * resume its suppliers while the codec's runtime PM is disabled and
-	 * its status is still RPM_SUSPENDED. Outside a system sleep
+	 * pm_runtime_set_active() on the codec resumes its suppliers while
+	 * the codec's runtime PM is disabled and its status is still
+	 * RPM_SUSPENDED. Outside a system sleep
 	 * transition, nothing else resumes the amplifier in that state.
 	 * During one, the codec's runtime PM is disabled for other reasons;
 	 * gb_amp_complete() then catches up.
@@ -525,28 +754,41 @@ static bool gb_amp_wanted(struct gb_amp *amp)
 }
 
 /*
- * Switch the output on if the amplifier is runtime active and needed but
- * still off. For callers that may find the amplifier already active, so
- * that its runtime_resume callback did not run.
+ * Whether the output is off but should be on. Called with hw_lock held.
+ *
+ * An amplifier that was resumed for the codec counts until it suspends: a
+ * codec that suspends briefly and resumes within the autosuspend delay finds
+ * the amplifier active and does not reach its runtime_resume callback.
+ */
+static bool gb_amp_startable(struct gb_amp *amp)
+{
+	return !amp->output_on && !amp->shutdown && !amp->sleeping &&
+	       pm_runtime_active(amp->dev) &&
+	       (amp->requested || gb_amp_wanted(amp));
+}
+
+/*
+ * Check the amplifier and switch its output on if it is needed but still off.
+ * For callers that may find the amplifier already active, so that its
+ * runtime_resume callback did not run.
  */
 static void gb_amp_refresh(struct gb_amp *amp)
 {
 	guard(mutex)(&amp->hw_lock);
 
-	if (amp->output_on || amp->shutdown || amp->sleeping)
-		return;
-	if (!pm_runtime_active(amp->dev))
-		return;
-	if (gb_amp_wanted(amp))
+	if (gb_amp_startable(amp))
 		gb_amp_power_up(amp);
 }
 
+/* The next start needs a new check of every amplifier. */
 static int gb_amp_runtime_suspend(struct device *dev)
 {
 	struct gb_amp *amp = dev_get_drvdata(dev);
 
 	guard(mutex)(&amp->hw_lock);
+	amp->requested = false;
 	gb_amp_power_down(amp);
+	clear_bit(amp->index, &gb_group.verified);
 
 	return 0;
 }
@@ -572,6 +814,7 @@ static int gb_amp_runtime_resume(struct device *dev)
 		return 0;
 
 	if (gb_amp_wanted(amp)) {
+		amp->requested = true;
 		gb_amp_power_up(amp);
 		return 0;
 	}
@@ -598,23 +841,30 @@ static int gb_amp_prepare(struct device *dev)
 }
 
 /*
- * Used for suspend, freeze and poweroff. The codec has already suspended
- * and released the amplifier, so it is put into runtime suspend with its
- * output off. It stays there across the transition unless a fallback or
- * force_on reference holds it.
+ * Used for suspend, freeze and poweroff. The amplifier is put into runtime
+ * suspend with its output off. If the codec has a stream open, or force_on
+ * holds the amplifier, its usage count stays raised and gb_amp_resume() starts
+ * it again. All amplifiers pass here before the first one resumes, so no check
+ * from before the transition counts afterwards.
  */
 static int gb_amp_suspend(struct device *dev)
 {
-	return pm_runtime_force_suspend(dev);
+	struct gb_amp *amp = dev_get_drvdata(dev);
+	int ret;
+
+	ret = pm_runtime_force_suspend(dev);
+	clear_bit(amp->index, &gb_group.verified);
+
+	return ret;
 }
 
 /*
  * Used for resume, thaw and restore. The amplifier may have lost power
  * (suspend-to-RAM on some platforms, hibernation), or it may have been left
  * in any state by the firmware or by the kernel that loaded a hibernation
- * image. A held amplifier is resumed and re-programmed if needed. Any other
- * amplifier is left runtime suspended with its output off; the codec
- * resumes it when it needs it, and gb_amp_power_up() re-programs it then.
+ * image. An amplifier that was in use is resumed, checked and re-programmed if
+ * needed. An idle one is left runtime suspended with its output off; the codec
+ * resumes it when it needs it, and gb_amp_power_up() checks it then.
  */
 static int gb_amp_resume(struct device *dev)
 {
@@ -718,33 +968,28 @@ static struct gb_amp *gb_group_first_amp(void)
 	return NULL;
 }
 
-/* Copy the group's view of the references to the amplifier. */
-static void gb_amp_update_hold(struct gb_amp *amp)
+/* Take a runtime PM reference that keeps the amplifier on (force_on). */
+static void gb_amp_hold(struct gb_amp *amp)
 {
-	guard(mutex)(&amp->hw_lock);
-	amp->hold = amp->held_fallback || amp->held_param;
-}
-
-/* Take or drop a runtime PM reference that keeps the amplifier on. */
-static void gb_amp_hold(struct gb_amp *amp, bool *held)
-{
-	if (*held)
+	if (amp->held)
 		return;
 
-	*held = true;
-	gb_amp_update_hold(amp);
+	amp->held = true;
+	scoped_guard(mutex, &amp->hw_lock)
+		amp->hold = true;
 	/* The usage count is raised even on error; gb_amp_release() drops it. */
 	pm_runtime_get_sync(amp->dev);
 	gb_amp_refresh(amp);
 }
 
-static void gb_amp_release(struct gb_amp *amp, bool *held)
+static void gb_amp_release(struct gb_amp *amp)
 {
-	if (!*held)
+	if (!amp->held)
 		return;
 
-	*held = false;
-	gb_amp_update_hold(amp);
+	amp->held = false;
+	scoped_guard(mutex, &amp->hw_lock)
+		amp->hold = false;
 	pm_runtime_mark_last_busy(amp->dev);
 	pm_runtime_put_autosuspend(amp->dev);
 }
@@ -756,21 +1001,36 @@ static void gb_amp_set_codec(struct gb_amp *amp, struct device *codec)
 }
 
 /*
- * The link is created with DL_FLAG_RPM_ACTIVE only if the codec is active,
- * so that the amplifier powers up for a stream that is already running.
- * The extra reference this takes is dropped at the codec's next runtime
- * suspend (see pm_runtime_release_supplier()). If the codec's runtime PM is
- * enabled, the codec is held active meanwhile, so that it cannot suspend
- * before the link exists and leave the amplifier on. A codec that resumes
- * while the link is being created (RPM_RESUMING) does not power the
- * amplifier until its next resume.
+ * Link the amplifier to the codec, @active telling whether the codec is
+ * active. In that case the amplifier is resumed here for a stream that is
+ * already running. The extra reference this takes is dropped at the codec's
+ * next runtime suspend (see pm_runtime_release_supplier()).
+ */
+static bool gb_amp_add_link(struct gb_amp *amp, struct device *codec, bool active)
+{
+	u32 flags = DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME;
+
+	if (active)
+		flags |= DL_FLAG_RPM_ACTIVE;
+	if (!device_link_add(codec, amp->dev, flags))
+		return false;
+	if (active)
+		gb_amp_refresh(amp);
+
+	return true;
+}
+
+/*
+ * The codec's usage count is held, so that it cannot suspend before the link
+ * exists and leave the amplifier on. A codec that is resuming meanwhile may
+ * have passed its suppliers before this one was added. Wait for it, and if it
+ * is active then, create the link again for an active codec. The codec's
+ * resume never takes gb_group.lock, so it can be waited for here.
  */
 static void gb_amp_link(struct gb_amp *amp)
 {
 	struct device *codec = gb_group.codec;
-	u32 flags = DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME;
-	struct device_link *link;
-	int codec_ref;
+	bool active, ok;
 
 	if (amp->linked || !codec)
 		return;
@@ -778,28 +1038,26 @@ static void gb_amp_link(struct gb_amp *amp)
 	/* Before the link exists: the codec can resume through it at once. */
 	gb_amp_set_codec(amp, codec);
 
-	codec_ref = pm_runtime_get_if_active(codec);
-	if (codec_ref > 0 ||
-	    (codec_ref < 0 && !pm_runtime_status_suspended(codec)))
-		flags |= DL_FLAG_RPM_ACTIVE;
+	pm_runtime_get_noresume(codec);
+	active = READ_ONCE(codec->power.runtime_status) == RPM_ACTIVE;
+	ok = gb_amp_add_link(amp, codec, active);
+	if (ok && !active) {
+		pm_runtime_barrier(codec);
+		if (!pm_runtime_status_suspended(codec)) {
+			device_link_remove(codec, amp->dev);
+			ok = gb_amp_add_link(amp, codec, true);
+		}
+	}
+	pm_runtime_put(codec);
 
-	link = device_link_add(codec, amp->dev, flags);
-	if (link && (flags & DL_FLAG_RPM_ACTIVE))
-		gb_amp_refresh(amp);
-	if (codec_ref > 0)
-		pm_runtime_put(codec);
-
-	if (!link) {
+	if (!ok) {
 		gb_amp_set_codec(amp, NULL);
-		dev_warn(amp->dev, "%s: cannot link to %s; keeping the amplifier on\n",
-			 amp->desc->name, dev_name(codec));
-		gb_amp_hold(amp, &amp->held_fallback);
+		dev_err(amp->dev, "%s: cannot link to %s; the speakers stay off\n",
+			amp->desc->name, dev_name(codec));
 		return;
 	}
 
 	amp->linked = true;
-	/* Once linked, the codec decides; drop any fallback reference. */
-	gb_amp_release(amp, &amp->held_fallback);
 }
 
 static void gb_amp_unlink(struct gb_amp *amp)
@@ -819,9 +1077,8 @@ static void gb_group_set_codec(struct device *codec)
 	unsigned int i;
 
 	gb_group.codec = codec;
-	gb_group.fallback = false;
 	/* The work re-checks gb_group.codec, so a non-sync cancel is enough. */
-	cancel_delayed_work(&gb_group.fallback_work);
+	cancel_delayed_work(&gb_group.codec_timeout_work);
 
 	for (i = 0; i < GB_AMP_MAX_AMPS; i++) {
 		if (gb_group.amps[i])
@@ -849,72 +1106,158 @@ static void gb_group_clear_codec(void)
 	gb_group.codec = NULL;
 }
 
-static void gb_fallback_work_fn(struct work_struct *work)
+static void gb_codec_timeout_work_fn(struct work_struct *work)
 {
 	struct gb_amp *first;
+
+	guard(mutex)(&gb_group.lock);
+
+	first = gb_group_first_amp();
+	if (!first || gb_group.codec)
+		return;
+
+	dev_err(first->dev,
+		"no HDA codec %08x (subsystem %08x) found after %u s; the speakers stay off\n",
+		gb_group.model->codec_vendor_id,
+		gb_group.model->codec_subsystem_id,
+		GB_AMP_CODEC_TIMEOUT_MS / 1000);
+}
+
+/*
+ * Bring all outputs in line with gb_group.verified: off if one amplifier is
+ * not verified, otherwise on where the amplifier is needed. Queued after
+ * every check that changes the result and every failure, because an amplifier
+ * cannot take the locks of the others from its own runtime PM callback. A
+ * normal suspend does not queue it; the next resume does.
+ */
+static void gb_group_sync(void)
+{
+	struct gb_amp *first = gb_group_first_amp();
+	unsigned int i, bad = 0;
+	struct gb_amp *amp;
+
+	lockdep_assert_held(&gb_group.lock);
+
+	if (!first)
+		return;
+
+	/* Some checks may be older than others: repeat them before a start. */
+	for (i = 0; i < GB_AMP_MAX_AMPS && gb_group_verified(gb_group.model); i++) {
+		amp = gb_group.amps[i];
+		if (!amp)
+			continue;
+		guard(mutex)(&amp->hw_lock);
+		if (gb_amp_startable(amp))
+			gb_amp_check(amp);
+	}
+
+	for (i = 0; i < gb_group.model->num_amps; i++) {
+		amp = gb_group.amps[i];
+		if (!amp) {
+			bad++;
+			continue;
+		}
+		guard(mutex)(&amp->hw_lock);
+		if (gb_group_verified(gb_group.model)) {
+			if (gb_amp_startable(amp))
+				gb_amp_enable(amp);
+		} else if (amp->output_on && !amp->off_failed) {
+			gb_amp_power_down(amp);
+		}
+		if (test_bit(i, &gb_group.failed))
+			bad++;
+	}
+
+	/* An amplifier that was not checked yet is no failure. */
+	if (!gb_group.complete)
+		return;
+	if (!bad && gb_group.state != GB_SPEAKERS_READY) {
+		gb_group.state = GB_SPEAKERS_READY;
+		dev_info(first->dev, "all %u amplifiers passed their checks\n",
+			 gb_group.model->num_amps);
+	} else if (bad && gb_group.state != GB_SPEAKERS_BLOCKED) {
+		gb_group.state = GB_SPEAKERS_BLOCKED;
+		dev_err(first->dev, "%u of %u amplifiers missing or failed; all speakers stay off\n",
+			bad, gb_group.model->num_amps);
+	}
+}
+
+/* Keep trying to switch off amplifiers that did not respond to it. */
+static void gb_off_retry_work_fn(struct work_struct *work)
+{
+	bool again = false;
 	unsigned int i;
 
 	guard(mutex)(&gb_group.lock);
 
-	if (!gb_group.num_amps || gb_group.codec || gb_group.fallback)
-		return;
-
-	gb_group.fallback = true;
-	first = gb_group_first_amp();
-	if (first)
-		dev_warn(first->dev,
-			 "no HDA codec %08x (subsystem %08x) found after %u s; keeping the amplifiers on\n",
-			 gb_group.model->codec_vendor_id,
-			 gb_group.model->codec_subsystem_id,
-			 GB_AMP_CODEC_TIMEOUT_MS / 1000);
-
 	for (i = 0; i < GB_AMP_MAX_AMPS; i++) {
-		if (gb_group.amps[i])
-			gb_amp_hold(gb_group.amps[i], &gb_group.amps[i]->held_fallback);
+		struct gb_amp *amp = gb_group.amps[i];
+
+		if (!amp)
+			continue;
+		guard(mutex)(&amp->hw_lock);
+		if (!amp->off_failed)
+			continue;
+		gb_amp_force_off(amp);
+		if (amp->off_failed)
+			again = true;
+		else
+			dev_info(amp->dev, "%s: switched off\n", amp->desc->name);
 	}
+
+	if (again)
+		queue_delayed_work(system_freezable_wq, &gb_group.off_retry_work,
+				   msecs_to_jiffies(GB_AMP_OFF_RETRY_MS));
+}
+
+static void gb_sync_work_fn(struct work_struct *work)
+{
+	guard(mutex)(&gb_group.lock);
+	gb_group_sync();
 }
 
 static int gb_group_add_amp(struct gb_amp *amp)
 {
 	struct device *codec;
-	bool first;
 
 	guard(mutex)(&gb_group.lock);
 
 	if (gb_group.amps[amp->index])
 		return -EBUSY;
 
-	first = !gb_group.num_amps;
 	gb_group.amps[amp->index] = amp;
-	gb_group.num_amps++;
 
-	if (force_on)
-		gb_amp_hold(amp, &amp->held_param);
-
-	if (first) {
+	if (!gb_group.num_amps++) {
 		gb_group.model = amp->model;
-		gb_group.fallback = false;
+		gb_group.state = GB_SPEAKERS_UNKNOWN;
+		gb_group.complete = false;
 
-		if (!IS_ENABLED(CONFIG_SND_HDA_CORE)) {
-			gb_group.fallback = true;
-			dev_warn(amp->dev,
-				 "kernel built without HDA core support; keeping the amplifiers on\n");
-		} else {
-			codec = gb_codec_find(amp->model);
-			if (codec)
-				gb_group_set_codec(codec);
-			else
-				schedule_delayed_work(&gb_group.fallback_work,
-						      msecs_to_jiffies(GB_AMP_CODEC_TIMEOUT_MS));
-		}
+		codec = gb_codec_find(amp->model);
+		if (codec)
+			gb_group_set_codec(codec);
+		else
+			schedule_delayed_work(&gb_group.codec_timeout_work,
+					      msecs_to_jiffies(GB_AMP_CODEC_TIMEOUT_MS));
+	} else if (gb_group.codec) {
+		gb_amp_link(amp);
 	}
 
-	if (gb_group.codec)
-		gb_amp_link(amp);
-	else if (gb_group.fallback)
-		gb_amp_hold(amp, &amp->held_fallback);
+	if (force_on)
+		gb_amp_hold(amp);
+
+	if (gb_group.num_amps == amp->model->num_amps)
+		gb_group.complete = true;
+	/* A codec that is already playing may be waiting for this amplifier. */
+	schedule_work(&gb_group.sync_work);
 
 	return 0;
+}
+
+/* From now on, missing amplifiers are not reported. */
+static void gb_group_expect_removal(void)
+{
+	guard(mutex)(&gb_group.lock);
+	gb_group.complete = false;
 }
 
 static void gb_group_del_amp(struct gb_amp *amp)
@@ -922,16 +1265,19 @@ static void gb_group_del_amp(struct gb_amp *amp)
 	guard(mutex)(&gb_group.lock);
 
 	gb_amp_unlink(amp);
-	gb_amp_release(amp, &amp->held_fallback);
-	gb_amp_release(amp, &amp->held_param);
+	gb_amp_release(amp);
 
 	gb_group.amps[amp->index] = NULL;
-	if (--gb_group.num_amps)
+	clear_bit(amp->index, &gb_group.verified);
+	clear_bit(amp->index, &gb_group.failed);
+	if (--gb_group.num_amps) {
+		/* The others must not play without it. */
+		schedule_work(&gb_group.sync_work);
 		return;
+	}
 
 	/* Last amplifier gone: forget the codec; a pending work is a no-op. */
 	gb_group_clear_codec();
-	gb_group.fallback = false;
 }
 
 #if IS_ENABLED(CONFIG_SND_HDA_CORE)
@@ -1098,8 +1444,11 @@ static int gb_amp_probe(struct i2c_client *client)
 	if (rev != GB_AMP_REV_ID_TESTED)
 		dev_warn(dev, "untested MAX98390 revision 0x%02x\n", rev);
 
-	scoped_guard(mutex, &amp->hw_lock)
+	scoped_guard(mutex, &amp->hw_lock) {
 		ret = gb_amp_hw_init(amp);
+		if (ret)
+			gb_amp_force_off(amp);
+	}
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot program %s\n",
 				     amp->desc->name);
@@ -1133,8 +1482,13 @@ static int gb_amp_probe(struct i2c_client *client)
 			 amp->desc->name, gb_amp_dsm_volume(amp));
 
 	/* Must not hold gb_group.lock: the new clients probe synchronously. */
-	if (amp->index == 0 && has_acpi_companion(dev))
+	if (amp->index == 0 && has_acpi_companion(dev)) {
 		gb_amp_create_siblings(amp);
+		/* Report amplifiers that did not probe. */
+		scoped_guard(mutex, &gb_group.lock)
+			gb_group.complete = true;
+		schedule_work(&gb_group.sync_work);
+	}
 
 	return 0;
 }
@@ -1142,7 +1496,11 @@ static int gb_amp_probe(struct i2c_client *client)
 static void gb_amp_remove(struct i2c_client *client)
 {
 	struct gb_amp *amp = i2c_get_clientdata(client);
+	unsigned int i;
 
+	/* The first amplifier takes the others with it; that is no failure. */
+	if (amp->index == 0)
+		gb_group_expect_removal();
 	gb_amp_remove_siblings(amp);
 	gb_group_del_amp(amp);
 
@@ -1150,8 +1508,17 @@ static void gb_amp_remove(struct i2c_client *client)
 	pm_runtime_dont_use_autosuspend(amp->dev);
 	pm_runtime_set_suspended(amp->dev);
 
+	/* gb_off_retry_work_fn() no longer sees the amplifier. */
 	guard(mutex)(&amp->hw_lock);
-	gb_amp_power_down(amp);
+	for (i = 0; i < GB_AMP_REMOVE_TRIES; i++) {
+		if (i)
+			msleep(100);
+		if (!gb_amp_output_off(amp) ||
+		    !regmap_write(amp->regmap, MAX98390_SOFTWARE_RESET, 0x01))
+			return;
+	}
+	dev_err(amp->dev, "%s: does not respond; its output may still be on\n",
+		amp->desc->name);
 }
 
 static void gb_amp_shutdown(struct i2c_client *client)
@@ -1190,14 +1557,35 @@ static struct i2c_driver gb_amp_driver = {
 	.id_table = gb_amp_i2c_ids,
 };
 
-static void __init gb_amp_check_volume(int *vol, const char *name)
+static void __init gb_amp_check_volume(int vol, u8 limit, const char *name)
 {
-	if (*vol >= -1 && *vol <= MAX98390_DSM_VOL_MAX)
+	if (vol > limit)
+		pr_warn("%s=%d is above the limit of this model; using %u\n",
+			name, vol, limit);
+}
+
+static void __init gb_amp_check_volumes(void)
+{
+	const struct dmi_system_id *dmi_id = dmi_first_match(gb_amp_dmi_table);
+	const struct gb_amp_model *model;
+	bool woofer = false, tweeter = false;
+	unsigned int i;
+
+	if (!dmi_id)
 		return;
 
-	pr_warn("%s=%d is out of range (0 to %d); using the model value\n",
-		name, *vol, MAX98390_DSM_VOL_MAX);
-	*vol = -1;
+	model = dmi_id->driver_data;
+	for (i = 0; i < model->num_amps; i++) {
+		const struct gb_amp_desc *desc = &model->amps[i];
+
+		if (desc->role == GB_AMP_WOOFER && !woofer) {
+			gb_amp_check_volume(woofer_volume, desc->dsm_volume, "woofer_volume");
+			woofer = true;
+		} else if (desc->role == GB_AMP_TWEETER && !tweeter) {
+			gb_amp_check_volume(tweeter_volume, desc->dsm_volume, "tweeter_volume");
+			tweeter = true;
+		}
+	}
 }
 
 /*
@@ -1230,9 +1618,10 @@ static int __init gb_amp_init(void)
 {
 	int ret;
 
-	INIT_DELAYED_WORK(&gb_group.fallback_work, gb_fallback_work_fn);
-	gb_amp_check_volume(&woofer_volume, "woofer_volume");
-	gb_amp_check_volume(&tweeter_volume, "tweeter_volume");
+	INIT_DELAYED_WORK(&gb_group.codec_timeout_work, gb_codec_timeout_work_fn);
+	INIT_WORK(&gb_group.sync_work, gb_sync_work_fn);
+	INIT_DELAYED_WORK(&gb_group.off_retry_work, gb_off_retry_work_fn);
+	gb_amp_check_volumes();
 
 #if IS_ENABLED(CONFIG_SND_HDA_CORE)
 	ret = bus_register_notifier(&snd_hda_bus_type, &gb_hda_bus_nb);
@@ -1256,11 +1645,14 @@ module_init(gb_amp_init);
 
 static void __exit gb_amp_exit(void)
 {
+	gb_group_expect_removal();
 	i2c_del_driver(&gb_amp_driver);
 #if IS_ENABLED(CONFIG_SND_HDA_CORE)
 	bus_unregister_notifier(&snd_hda_bus_type, &gb_hda_bus_nb);
 #endif
-	cancel_delayed_work_sync(&gb_group.fallback_work);
+	cancel_delayed_work_sync(&gb_group.codec_timeout_work);
+	cancel_work_sync(&gb_group.sync_work);
+	cancel_delayed_work_sync(&gb_group.off_retry_work);
 }
 module_exit(gb_amp_exit);
 
